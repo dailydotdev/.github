@@ -23,7 +23,7 @@ literals are checked (plus markup text in JSX, Astro, Vue and Svelte files);
 comments, docstrings and test files are skipped: the check is about copy people
 read.
 """
-import argparse, fnmatch, json, os, re, subprocess, sys
+import argparse, codecs, fnmatch, json, os, re, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORDS = json.load(open(os.path.join(HERE, 'uk-to-us.json'), encoding='utf-8'))
@@ -57,8 +57,21 @@ DEFAULT_IGNORE = [
     '*/mock/*', '*/mocks/*', '*_mock.go', 'mock_*.go', '*.d.ts',
 ]
 # Lines in French, German, Spanish and other languages use words such as "centres"
-# that are correct there; two or more of these letters mark a line as not English.
-NON_ENGLISH = re.compile(r'[àâçéèêëîïôùûüÿœæäößñáíóú¿¡]', re.I)
+# that are correct there. Two or more words with these letters (or a ¿ or ¡) mark a
+# line as not English; English loanwords such as résumé and café don't count.
+ACCENTED_WORD = re.compile(r'[^\W\d_]*[àâçéèêëîïôùûüÿœæäößñáíóú][^\W\d_]*', re.I)
+LOANWORDS = {
+    'résumé', 'résumés', 'resumé', 'resumés', 'café', 'cafés', 'naïve', 'naïvely', 'naïveté', 'cliché',
+    'clichés', 'clichéd', 'façade', 'façades', 'déjà', 'vu', 'fiancé', 'fiancée', 'décor', 'début', 'débuts',
+    'entrée', 'entrées', 'soirée', 'soirées', 'protégé', 'protégés', 'rosé', 'à', 'élan', 'éclair', 'über',
+    'crème', 'brûlée', 'détente', 'exposé', 'exposés', 'passé', 'touché', 'doppelgänger', 'sauté', 'purée',
+    'flambé', 'frappé', 'blasé', 'appliqué', 'jalapeño', 'jalapeños', 'piñata', 'señor', 'coördinate',
+    'pokémon', 'beyoncé', 'josé', 'zoë', 'chloé', 'renée', 'andré', 'rené', 'müller', 'nestlé', 'société',
+}
+
+def non_english(line):
+    if '¿' in line or '¡' in line: return True
+    return sum(1 for w in ACCENTED_WORD.findall(line) if w.lower() not in LOANWORDS) >= 2
 
 def case_like(src, dst):
     if src.isupper(): return dst.upper()
@@ -71,14 +84,31 @@ def load_ignore(root):
     if os.path.exists(path):
         for line in open(path, encoding='utf-8'):
             line = line.strip()
-            if line and not line.startswith('#'): globs.append(line.rstrip('/') + ('*' if line.endswith('/') else ''))
+            if not line or line.startswith('#'): continue
+            line = line.lstrip('/')  # patterns are relative to the repository root
+            # "dir/" means everything under dir, not every path that starts with "dir".
+            globs.append(line.rstrip('/') + '/*' if line.endswith('/') else line)
     return globs
 
 def ignored(path, globs):
     return any(fnmatch.fnmatch(path, g) for g in globs)
 
+class GitError(Exception):
+    pass
+
 def git(*args):
-    return subprocess.run(['git', *args], capture_output=True, check=True).stdout
+    r = subprocess.run(['git', '-c', 'core.quotePath=false', *args], capture_output=True)
+    if r.returncode:
+        raise GitError(f"git {' '.join(args)} failed: {r.stderr.decode('utf-8', 'replace').strip()}")
+    return r.stdout
+
+def diff_path(header):
+    """Return the new path from a '+++ ' diff header, or None for /dev/null."""
+    name = header[4:].rstrip('\t')  # git adds a tab after names that contain a space
+    if name.startswith('"') and name.endswith('"'):  # C-quoted: tabs, quotes, backslashes
+        raw = codecs.escape_decode(name[1:-1].encode('utf-8', 'surrogateescape'))[0]
+        name = raw.decode('utf-8', 'surrogateescape')
+    return name[2:] if name.startswith('b/') else None
 
 def is_text(path):
     try:
@@ -87,15 +117,23 @@ def is_text(path):
 
 def added_lines(base):
     """Yield (path, line_no) for every line added since the merge base with `base`."""
-    diff = git('diff', '--unified=0', '--no-color', '--no-ext-diff', '--diff-filter=AMR', f'{base}...HEAD').decode('utf-8', 'replace')
-    path = None
+    diff = git('diff', '--unified=0', '--no-color', '--no-ext-diff', '--diff-filter=AMR',
+               '--src-prefix=a/', '--dst-prefix=b/', f'{base}...HEAD').decode('utf-8', 'surrogateescape')
+    path, pending = None, 0
     for line in diff.split('\n'):
+        # Inside a hunk, count its lines off: a body line can itself start with
+        # "+++ " or "@@" (an added "++ i"), so it must not be read as a header.
+        if pending:
+            if line and line[0] in '+- ': pending -= 1
+            continue
         if line.startswith('+++ '):
-            path = line[6:] if line.startswith('+++ b/') else None
-        elif line.startswith('@@') and path:
-            m = re.search(r'\+(\d+)(?:,(\d+))?', line)
-            start, count = int(m.group(1)), int(m.group(2) or 1)
-            for n in range(start, start + count): yield path, n
+            path = diff_path(line)
+        elif line.startswith('@@'):
+            m = re.match(r'@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@', line)
+            old, start, new = int(m.group(1) or 1), int(m.group(2)), int(m.group(3) or 1)
+            pending = old + new
+            if path:
+                for n in range(start, start + new): yield path, n
 
 
 def lex(text, ext):
@@ -107,6 +145,7 @@ def lex(text, ext):
     interp = backtick and ext != '.go'
     triple = py or ext in ('.swift', '.kt', '.kts', '.scala', '.dart')
     markup = ext in MARKUP
+    rust = ext == '.rs'
     out, i, n = ['c'] * len(text), 0, len(text)
 
     def fill(a, b, k):
@@ -120,7 +159,8 @@ def lex(text, ext):
             e = text.find('*/', i + 2); e = n if e < 0 else e + 2; fill(i, e, 'x'); i = e
         elif markup and text.startswith('<!--', i):
             e = text.find('-->', i + 4); e = n if e < 0 else e + 3; fill(i, e, 'x'); i = e
-        elif hash_comments and ch == '#':
+        elif hash_comments and ch == '#' and not (shell and i and text[i - 1] not in ' \t\n;|&()'):
+            # In shell, "#" only starts a comment at a word start: not in $#, ${#arr[@]} or a#b.
             e = text.find('\n', i); e = n if e < 0 else e; fill(i, e, 'x'); i = e
         elif triple and text.startswith(('"""', "'''"), i):
             q = text[i:i + 3]; e = text.find(q, i + 3); e = n if e < 0 else e + 3
@@ -131,6 +171,9 @@ def lex(text, ext):
         elif ch in '"\'' or (ch == '`' and backtick):
             if markup and ch == "'" and i and text[i - 1].isalpha():
                 i += 1; continue  # an apostrophe in text, not a string
+            if rust and ch == "'" and re.match(r"'[A-Za-z_]\w*(?!')\b", text[i:i + 64]) \
+                    and not text.startswith("'", i + 2):
+                i += 1; continue  # a lifetime such as 'a or 'static, not a char literal
             j, code_at = i + 1, []
             while j < n and text[j] != ch:
                 if text[j] == '\\': j += 1
@@ -184,6 +227,15 @@ def checkable(path, text):
         return out
     if ext in HASH_LINES or HASH_NAMES.search(path):
         return ['' if COMMENT.match(l) else l for l in lines]
+    if ext == '.mdx':  # import and export lines are code
+        return ['' if re.match(r'\s*(import|export)\b', l) else l for l in lines]
+    if ext in ('.html', '.htm'):  # inline scripts and styles: only their strings are copy
+        chars = list(text)
+        for m in re.finditer(r'<(script|style)\b[^>]*>(.*?)</\1\s*>', text, re.S | re.I):
+            body = m.group(2)
+            for j, k in enumerate(lex(body, '.js' if m.group(1).lower() == 'script' else '.css')):
+                if k != 's' and body[j] != '\n': chars[m.start(2) + j] = ' '
+        return ''.join(chars).split('\n')
     return lines
 
 def findings_in(line):
@@ -209,6 +261,11 @@ def findings_in(line):
         if before and before in '\'"`' and after == before and (word.islower() or word.isupper()): continue
         yield s, word, case_like(word, us)
 
+def gha_escape(value, prop=False):
+    """Escape a value for a GitHub Actions workflow command."""
+    value = value.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+    return value.replace(':', '%3A').replace(',', '%2C') if prop else value
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = ap.add_mutually_exclusive_group(required=True)
@@ -217,6 +274,13 @@ def main():
     ap.add_argument('--fix', action='store_true', help='replace flagged words with the American spelling')
     args = ap.parse_args()
 
+    try:
+        return run(args)
+    except GitError as e:
+        print(e, file=sys.stderr)
+        return 2
+
+def run(args):
     root = git('rev-parse', '--show-toplevel').decode().strip()
     os.chdir(root)
     globs = load_ignore(root)
@@ -228,33 +292,42 @@ def main():
         for p, n in added_lines(args.base):
             targets.setdefault(p, set()).add(n)
 
-    problems, fixed_files = [], 0
+    problems, fixed_files, skipped = [], 0, []
     for path, lines in sorted(targets.items()):
         if ignored(path, globs) or TEST_PATH.search(path) or os.path.islink(path) or not os.path.isfile(path) \
                 or not is_text(path): continue
-        raw = open(path, encoding='utf-8', errors='replace').read()
+        data = open(path, 'rb').read()
+        try:
+            raw, decodable = data.decode('utf-8'), True
+        except UnicodeDecodeError:  # still checked, but never rewritten: that would mangle bytes
+            raw, decodable = data.decode('utf-8', 'replace'), False
         text, view = raw.split('\n'), checkable(path, raw)
         changed = False
         for i, line in enumerate(text, 1):
             if lines is not None and i not in lines: continue
-            if INLINE_IGNORE in line or len(NON_ENGLISH.findall(line)) >= 2: continue
+            if INLINE_IGNORE in line or non_english(line): continue
             hits = list(findings_in(view[i - 1]))
             for col, uk, us in hits:
                 problems.append((path, i, col + 1, uk, us))
-            if args.fix and hits:
+            if args.fix and hits and decodable:
                 for col, uk, us in reversed(hits):
                     line = line[:col] + us + line[col + len(uk):]
                 text[i - 1] = line; changed = True
         if changed:
-            open(path, 'w', encoding='utf-8').write('\n'.join(text)); fixed_files += 1
+            with open(path, 'w', encoding='utf-8', newline='') as f: f.write('\n'.join(text))
+            fixed_files += 1
+        elif args.fix and not decodable and any(p[0] == path for p in problems):
+            skipped.append(path)
 
     gha = os.environ.get('GITHUB_ACTIONS') == 'true'
     for path, line, col, uk, us in problems:
         msg = f'UK spelling "{uk}": use "{us}" (daily.dev copy is American English).'
-        if gha: print(f'::error file={path},line={line},col={col},title=American English::{msg}')
+        if gha: print(f'::error file={gha_escape(path, True)},line={line},col={col},title=American English::{gha_escape(msg)}')
         else: print(f'{path}:{line}:{col}: {msg}')
     if args.fix:
-        print(f'Fixed {len(problems)} spelling(s) in {fixed_files} file(s). Review the diff before committing.')
+        print(f'Fixed the spellings in {fixed_files} file(s). Review the diff before committing.')
+        for path in skipped:
+            print(f'Not rewritten, not valid UTF-8: {path}. Fix it by hand.', file=sys.stderr)
         return 0
     if problems:
         print(f'\n{len(problems)} UK spelling(s) found. Use the American spelling, or add '
