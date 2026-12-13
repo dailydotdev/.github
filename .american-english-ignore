@@ -1,0 +1,3 @@
+# Paths the American English check skips.
+# The check's own docs and word list name the UK spellings on purpose.
+scripts/american-english/

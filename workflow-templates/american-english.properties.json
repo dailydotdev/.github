@@ -1,0 +1,6 @@
+{
+  "name": "American English",
+  "description": "Fail pull requests that add UK English spellings to daily.dev copy.",
+  "iconName": "octicon checklist",
+  "categories": ["Automation"]
+}

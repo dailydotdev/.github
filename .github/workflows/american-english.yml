@@ -1,0 +1,40 @@
+# Reusable check: fails a pull request that adds UK English spellings.
+# daily.dev copy is written in American English. Call this from any repository:
+#
+#   jobs:
+#     american-english:
+#       uses: dailydotdev/.github/.github/workflows/american-english.yml@master
+#
+# See scripts/american-english/check.py for how to ignore a line or a path.
+name: American English
+
+on:
+  workflow_call:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  spelling:
+    name: American English spelling
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the pull request
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          path: repo
+      - name: Check out the checker
+        uses: actions/checkout@v4
+        with:
+          repository: dailydotdev/.github
+          path: .american-english
+          sparse-checkout: scripts/american-english
+      - name: Look for UK spellings in added lines
+        working-directory: repo
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 ../.american-english/scripts/american-english/check.py --base "$BASE_SHA"

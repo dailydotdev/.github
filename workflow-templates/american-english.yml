@@ -1,0 +1,11 @@
+name: American English
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  american-english:
+    uses: dailydotdev/.github/.github/workflows/american-english.yml@master
